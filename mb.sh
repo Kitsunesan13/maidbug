@@ -487,6 +487,36 @@ if [ "$DEPTH" = "mariana" ]; then
 else
   K_D=5; K_JS="-jc"
 fi
+# Hard wall-clock cap on Stage 4's crawl, independent of -d/depth.
+# Confirmed in production use (run.log on a Moodle LMS target): katana
+# returned 1,021,092 raw URLs from a single host before scope-filtering,
+# classic crawler-trap behavior (a calendar or paginated listing whose
+# "next"/"prev" links generate endless distinct URLs) — that alone ate
+# about an hour of wall-clock time, with Arjun then hanging for ~2 more
+# hours on the resulting endpoint list before crashing. depth alone can't
+# protect against this: a trap keeps generating new in-scope URLs at
+# every depth level. -ct is katana's own crawl-duration cutoff; once hit,
+# katana stops crawling and uses whatever it already collected, so
+# Stage 4 (and everything after it) has a predictable ceiling on a daily
+# run regardless of what the target throws at it.
+case "$MODE" in
+  stealth)  K_CT="45m" ;;
+  brawler)  K_CT="20m" ;;
+  *)        K_CT="30m" ;;
+esac
+# Same idea, applied to Arjun: confirmed in production use (run.log) that
+# arjun can hang for hours (2+ hours observed on only 161 input URLs,
+# vastly disproportionate to that input size) before eventually crashing
+# on its own with a Python traceback anyway — so the multi-hour wait
+# bought nothing. Wrapping it in `timeout` bounds the worst case to a
+# predictable ceiling; a timeout here still lets the pipeline move on
+# with whatever -oT output arjun had written so far (its output file is
+# flushed incrementally per-URL, not only at the very end).
+case "$MODE" in
+  stealth)  ARJUN_TIMEOUT="30m" ;;
+  brawler)  ARJUN_TIMEOUT="15m" ;;
+  *)        ARJUN_TIMEOUT="20m" ;;
+esac
 # Report severity is intentionally narrower than scan severity: we still
 # SCAN low/info-tagged templates (Stage 3.5 keeps cors/config/exposure
 # findings regardless of severity, since e.g. a misconfigured CORS policy
@@ -849,7 +879,19 @@ nuclei_verify_findings() {
       continue
     fi
     recheck_out=$(mktemp "${TMPDIR:-/tmp}/maidbug_recheck.XXXXXX")
-    nuclei -t "$tpl_id" -u "$matched_at" -silent -jsonl -timeout "$S_L" -retries 1 -H "User-Agent: $(get_random_ua)" "${H_NUCLEI[@]}" -o "$recheck_out" >/dev/null 2>&1
+    # `< /dev/null` here is not cosmetic: this whole loop's input comes
+    # from a process-substitution pipe (`done < <(jq -c ...)` below). Any
+    # command inside the loop body that inherits stdin instead of having
+    # it explicitly redirected can end up reading from — and draining —
+    # that same pipe behind the `read` command's back. nuclei probes/polls
+    # stdin at startup regardless of `-u` being given, so without this
+    # redirect it was silently stealing lines meant for later loop
+    # iterations: confirmed on a real run where a raw jsonl with 8 matches
+    # produced only 3 total lines across *_verified.jsonl + *_unverified.jsonl
+    # combined — 5 findings vanished with no trace in either file, not
+    # because they were judged anything, but because the outer `read`
+    # never got their line at all.
+    nuclei -t "$tpl_id" -u "$matched_at" -silent -jsonl -timeout "$S_L" -retries 2 -H "User-Agent: $(get_random_ua)" "${H_NUCLEI[@]}" -o "$recheck_out" < /dev/null >/dev/null 2>&1
     if [ -s "$recheck_out" ]; then
       echo "$line" >> "$verified"
     else
@@ -927,6 +969,27 @@ if ! is_done "STAGE_1"; then
     fi
   else
     cp "$OUT_DIR/01_subfinder_subdomains_raw.txt" "$OUT_DIR/01_subfinder_subdomains.txt"
+  fi
+
+  # GUARANTEE: whatever subfinder/dnsx did or didn't find, the host the
+  # user actually asked us to scan must always be in this list. Without
+  # this, every downstream stage that reads "01_subfinder_subdomains.txt"
+  # as its target list (naabu, rustscan, Stage 1.5 takeover scan) can end
+  # up scanning ZERO real hosts and silently report a clean/empty result
+  # instead of an error — this is exactly what happened on a real run
+  # against an already-fully-qualified target (lms.telkomuniversity.ac.id):
+  # subfinder guessed one unrelated, non-resolving "www." candidate, dnsx
+  # correctly rejected it ("no output"), the fallback then copied that
+  # same bad raw guess forward, and naabu got fed a target list that
+  # never contained the real host at all (FTL: no valid ipv4/ipv6
+  # targets found), so Stage 2 never actually ran despite the host being
+  # confirmed live moments later in Stage 3. A target the user explicitly
+  # provided is trusted here without re-validation — dnsx's job is to
+  # catch bad subfinder GUESSES, not to second-guess the user's own input.
+  if ! grep -qxF "$TARGET" "$OUT_DIR/01_subfinder_subdomains.txt" 2>/dev/null; then
+    echo "$TARGET" >> "$OUT_DIR/01_subfinder_subdomains.txt"
+    sort -u -o "$OUT_DIR/01_subfinder_subdomains.txt" "$OUT_DIR/01_subfinder_subdomains.txt"
+    log_msg "[INFO] Stage 1: target host itself was not present in the resolved subdomain list — added it back so downstream stages (naabu/rustscan/takeover) always have at least the real target to scan."
   fi
   mark_done "STAGE_1"
 else
@@ -1025,6 +1088,10 @@ if ! is_done "STAGE_2"; then
       fi
       unset IP_TO_PORTS
       if [ ! -s "$OUT_DIR/02_port_scan_results.txt" ]; then cp "$OUT_DIR/01_subfinder_subdomains.txt" "$OUT_DIR/02_port_scan_results.txt"; fi
+      # Same dedup as the naabu branch below: two hostnames that resolve to
+      # the same IP (or any other overlap in the cross-join above) can
+      # produce the same host:port line more than once.
+      sort -u -o "$OUT_DIR/02_port_scan_results.txt" "$OUT_DIR/02_port_scan_results.txt" 2>/dev/null
       mark_done "STAGE_2"
     else
       log_msg "[ERROR] Stage 2 rustscan call failed/exited non-zero. stderr: $(tr '\n' ' ' < "$OUT_DIR/.stage2_stderr" 2>/dev/null | cut -c1-500)"
@@ -1040,6 +1107,16 @@ if ! is_done "STAGE_2"; then
     # CDN edge, not the origin — a common source of misleading port lists.
     if naabu "${NAABU_TGT[@]}" -silent -c "$N_C" -rate "$N_RL" -ec -o "$OUT_DIR/02_port_scan_results.txt" > /dev/null 2>"$OUT_DIR/.stage2_stderr"; then
       if [ ! -s "$OUT_DIR/02_port_scan_results.txt" ]; then cp "$OUT_DIR/01_subfinder_subdomains.txt" "$OUT_DIR/02_port_scan_results.txt"; fi
+      # Dedup: naabu writes one "host:port" line per resolved IP behind that
+      # hostname, not one line per unique host:port pair. A hostname with
+      # multiple A records (any CDN/WAF/round-robin target — Cloudflare,
+      # Akamai, CloudFront, etc.) ends up with every open port listed twice,
+      # three times, etc. (confirmed on a real run: a 2-A-record Cloudflare
+      # host produced ":80" and ":443" twice each). Harmless to the pipeline
+      # itself (httpx in Stage 3 dedupes by URL on its own), but it's pure
+      # noise for anyone reading this file by hand and it inflates any count
+      # someone derives directly from it — so collapse it to unique lines.
+      sort -u -o "$OUT_DIR/02_port_scan_results.txt" "$OUT_DIR/02_port_scan_results.txt" 2>/dev/null
       mark_done "STAGE_2"
     else
       log_msg "[ERROR] Stage 2 naabu call failed/exited non-zero — if this keeps failing on a chroot/Termux environment (raw-socket permission issues are common there), retry with -Rs to use RustScan instead. stderr: $(tr '\n' ' ' < "$OUT_DIR/.stage2_stderr" 2>/dev/null | cut -c1-500)"
@@ -1312,7 +1389,7 @@ if ! is_done "STAGE_4"; then
   # without it, "filtered" (the query-string/API endpoint list every
   # later stage treats as the interesting set) was getting diluted with
   # CSS/image/font URLs that can never carry a meaningful parameter.
-  if katana "${KAT_TGT[@]}" -silent -d "$K_D" -rl "$K_EFFECTIVE_RL" $K_JS -ef css,png,jpg,jpeg,gif,svg,woff,woff2,ico,ttf,eot,map "${K_HEADLESS_ARGS[@]}" -H "User-Agent: $CUR_UA" "${H_KATANA[@]}" -o "$OUT_DIR/04_katana_endpoints_raw.txt" > /dev/null 2>"$OUT_DIR/.stage4_stderr"; then
+  if katana "${KAT_TGT[@]}" -silent -d "$K_D" -rl "$K_EFFECTIVE_RL" -ct "$K_CT" $K_JS -ef css,png,jpg,jpeg,gif,svg,woff,woff2,ico,ttf,eot,map "${K_HEADLESS_ARGS[@]}" -H "User-Agent: $CUR_UA" "${H_KATANA[@]}" -o "$OUT_DIR/04_katana_endpoints_raw.txt" > /dev/null 2>"$OUT_DIR/.stage4_stderr"; then
     # Arjun's hidden-param discovery is run per discovered endpoint (not
     # only against the bare live-host roots as before), since parameter
     # fuzzing on "/" rarely reflects what a deeper app endpoint accepts.
@@ -1355,8 +1432,19 @@ if ! is_done "STAGE_4"; then
     fi
     if [ -s "$ARJUN_INPUT" ]; then ARJ_TGT=("-i" "$ARJUN_INPUT"); fi
     if [ "$MODE" = "stealth" ]; then ARJ_PACE=("-d" "1" "--stable"); else ARJ_PACE=(); fi
-    if ! arjun "${ARJ_TGT[@]}" -t "$H_T" "${ARJ_PACE[@]}" "${H_ARJUN[@]}" -oT "$OUT_DIR/05_arjun_hidden_params.txt" > /dev/null 2>"$OUT_DIR/.stage4_arjun_stderr"; then
-      log_msg "[ERROR] Stage 4 arjun call failed/exited non-zero (katana still succeeded). stderr: $(tr '\n' ' ' < "$OUT_DIR/.stage4_arjun_stderr" 2>/dev/null | cut -c1-500)"
+    timeout "$ARJUN_TIMEOUT" arjun "${ARJ_TGT[@]}" -t "$H_T" "${ARJ_PACE[@]}" "${H_ARJUN[@]}" -oT "$OUT_DIR/05_arjun_hidden_params.txt" > /dev/null 2>"$OUT_DIR/.stage4_arjun_stderr"
+    ARJUN_EXIT=$?
+    # NOTE: deliberately NOT written as "if ! timeout ...; then ARJUN_EXIT=$?",
+    # because inside that then-block $? reflects the (already-negated) if
+    # condition's own result, not the real exit code of timeout/arjun — it
+    # reads back as 0 every single time regardless of what actually happened,
+    # which silently broke the 124-vs-other-failure distinction below.
+    if [ "$ARJUN_EXIT" -ne 0 ]; then
+      if [ "$ARJUN_EXIT" -eq 124 ]; then
+        log_msg "[WARN] Stage 4 arjun hit the $ARJUN_TIMEOUT timeout and was killed (katana still succeeded) — keeping whatever -oT had written so far. If this keeps happening, the target may just have too many endpoints for arjun in this MODE; consider -m brawler for more throughput, or ignore (the main crawl/triage pipeline doesn't depend on arjun's hidden-param results)."
+      else
+        log_msg "[ERROR] Stage 4 arjun call failed/exited non-zero (exit $ARJUN_EXIT, katana still succeeded). stderr: $(tr '\n' ' ' < "$OUT_DIR/.stage4_arjun_stderr" 2>/dev/null | cut -c1-500)"
+      fi
     fi
     rm -f "$OUT_DIR/.stage4_arjun_stderr"
 
@@ -1865,11 +1953,17 @@ if ! is_done "STAGE_5"; then
         drop_if_empty "$OUT_DIR/05_trufflehog_unverified_secrets.txt"
       fi
       rm -f "$OUT_DIR/.trufflehog_verified_raw.jsonl" "$OUT_DIR/.trufflehog_all_raw.jsonl"
+      JS_DL_COUNT=$(find "$JS_DIR" -type f -name '*.js' 2>/dev/null | wc -l)
+      JS_VER_COUNT=$([ -s "$OUT_DIR/05_trufflehog_verified_secrets.txt" ] && wc -l < "$OUT_DIR/05_trufflehog_verified_secrets.txt" || echo 0)
+      JS_UNVER_COUNT=$([ -s "$OUT_DIR/05_trufflehog_unverified_secrets.txt" ] && wc -l < "$OUT_DIR/05_trufflehog_unverified_secrets.txt" || echo 0)
+      log_msg "[INFO] Stage 5: $JS_DL_COUNT JS/sourcemap file(s) downloaded and scanned — $JS_VER_COUNT verified secret(s), $JS_UNVER_COUNT unverified."
       mark_done "STAGE_5"
     else
+      log_msg "[WARN] Stage 5: JS URLs were found but none downloaded successfully (network/host issue?) — nothing for trufflehog to scan this run."
       mark_done "STAGE_5"
     fi
   else
+    log_msg "[INFO] Stage 5: no .js/.js.map URLs found in the crawl — nothing to scan."
     mark_done "STAGE_5"
   fi
   drop_if_empty "$OUT_DIR/05_js_url_map.tsv"
@@ -1976,7 +2070,19 @@ if ! is_done "STAGE_7"; then
   if [ -s "$TGT_FILE" ]; then NUC_TGT=("-l" "$TGT_FILE"); elif [ -s "$OUT_DIR/03_httpx_live_hosts.txt" ]; then NUC_TGT=("-l" "$OUT_DIR/03_httpx_live_hosts.txt"); else NUC_TGT=("-u" "$TARGET"); fi
 
   CUR_UA=$(get_random_ua)
-  if nuclei "${NUC_TGT[@]}" -silent -as -c "$N_C" -rl "$N_RL" -timeout "$S_L" -retries "$S_R" -mhe "$N_MHE" -etags "$NOISY_TAGS" -dast -severity "$N_SEV" -ept ssl $N_EXTRA -jsonl -irr -H "User-Agent: $CUR_UA" "${H_NUCLEI[@]}" -o "$OUT_DIR/07_nuclei_dast_active_fuzz_raw.jsonl" > /dev/null 2>"$OUT_DIR/.stage7_stderr"; then
+  # No -as here, unlike Stage 6. Confirmed in production use (run.log):
+  # nuclei with "-as -dast" together FATALS outright — "could not create
+  # automatic scan service: could not find any templates with tech tag"
+  # — instead of returning 0 matches, whenever the tech stack -as
+  # fingerprints has no templates that are ALSO tagged -dast (narrow
+  # DAST template coverage per tech makes that intersection empty for
+  # plenty of real targets). That took Stage 7 — the actual active
+  # fuzzing stage — to zero runs across an entire multi-hour scan, with
+  # no DAST findings possible at all, confirmed-clean or otherwise.
+  # -dast alone already scopes the template set to DAST-tagged templates,
+  # so -as's extra tech-based narrowing on top is not worth this failure
+  # mode.
+  if nuclei "${NUC_TGT[@]}" -silent -c "$N_C" -rl "$N_RL" -timeout "$S_L" -retries "$S_R" -mhe "$N_MHE" -etags "$NOISY_TAGS" -dast -severity "$N_SEV" -ept ssl $N_EXTRA -jsonl -irr -H "User-Agent: $CUR_UA" "${H_NUCLEI[@]}" -o "$OUT_DIR/07_nuclei_dast_active_fuzz_raw.jsonl" > /dev/null 2>"$OUT_DIR/.stage7_stderr"; then
     nuclei_verify_findings "$OUT_DIR/07_nuclei_dast_active_fuzz_raw.jsonl" "$OUT_DIR/07_nuclei_dast_active_fuzz"
     drop_if_empty "$OUT_DIR/07_nuclei_dast_active_fuzz_raw.jsonl"
     mark_done "STAGE_7"
@@ -2267,6 +2373,29 @@ PRIORITY_FILE="$OUT_DIR/09_PRIORITY_REVIEW.txt"
     cat "$OUT_DIR/.pr_crit_high.txt"
   fi
   rm -f "$OUT_DIR/.pr_crit_high.txt"
+
+  # Critical/high findings that did NOT reproduce on the second pass are
+  # deliberately excluded from section 3 above (that's the whole point of
+  # verification), but "didn't reproduce once" is not the same as "isn't
+  # real" — a single-shot recheck against a CDN/WAF-fronted target (rate
+  # limiting, bot-challenge rotation, edge cache variance) can false-negative
+  # a genuine finding just as easily as it filters a genuine fluke. Hiding
+  # these completely means a real, evidence-backed CVE match (confirmed on
+  # a production run: an unauthenticated Moodle H5P content-disclosure CVE
+  # that returned real, sensitive 200-OK content on its one-and-only raw
+  # match) can disappear from this report entirely just because the recheck
+  # happened to fail. So they get their own clearly-labeled section instead
+  # of silent exclusion — still never claimed as confirmed, just not hidden.
+  for jf in "$OUT_DIR"/06_nuclei_standard_cve_vulns_unverified.jsonl "$OUT_DIR"/07_nuclei_dast_active_fuzz_unverified.jsonl "$OUT_DIR"/06_5_nuclei_custom_unverified.jsonl "$OUT_DIR"/03_5_nuclei_quickwins_unverified.jsonl "$OUT_DIR"/03_6_nuclei_graphql_unverified.jsonl; do
+    [ -s "$jf" ] || continue
+    jq -r 'select(.info.severity == "critical" or .info.severity == "high") | "   [" + (.info.severity | ascii_upcase) + "] " + (.["template-id"] // "unknown") + " @ " + (.["matched-at"] // .host // "unknown")' "$jf" 2>/dev/null
+  done | sort -u > "$OUT_DIR/.pr_crit_high_unverified.txt"
+  if [ -s "$OUT_DIR/.pr_crit_high_unverified.txt" ]; then
+    echo ""
+    echo "3.1) CRITICAL/HIGH — DID NOT REPRODUCE ON RE-CHECK (re-test manually before dismissing; single-shot verification against CDN/WAF-fronted hosts can false-negative real findings — see the matching *_unverified.jsonl for the original request/response):"
+    cat "$OUT_DIR/.pr_crit_high_unverified.txt"
+  fi
+  rm -f "$OUT_DIR/.pr_crit_high_unverified.txt"
 
   if [ -s "$OUT_DIR/07_5_dalfox_confirmed_xss.txt" ]; then
     echo ""
