@@ -10,7 +10,7 @@ Automated reconnaissance, attack-surface mapping, and vulnerability triage pipel
 - **Flexible Port & Service Discovery:** Supports `naabu` (SYN/connect with CDN exclusion) or `rustscan` (`-Rs` for environments without raw-socket privileges), followed by `nmap -sV` fingerprinting on non-web ports.
 - **Session Freshness Check & Multi-Identity Diffing:** Verifies whether provided session headers (`-H`) are still active at startup, and supports 3-way access control comparison (anonymous vs. low-privilege `-H` vs. high-privilege `-A`) using JSON key-structure comparison and response-size heuristics.
 - **GraphQL & JS Asset Analysis:** Probes common GraphQL endpoints for enabled introspection (dumping schemas and extracting query/mutation fields) and scans JavaScript bundles plus `.js.map` sourcemaps via `trufflehog`, mapping findings back to their source URLs.
-- **False-Positive Reduction:** Re-verifies raw `nuclei` matches independently before marking them as verified, applies two-probe soft-404 baseline filtering, and deduplicates endpoint paths prior to parameter fuzzing.
+- **False-Positive Reduction:** Re-verifies raw `nuclei` matches independently before marking them as verified, applies two-probe soft-404 baseline filtering, and deduplicates endpoint paths prior to parameter fuzzing. Findings that fail this re-check are **not discarded** — a single-shot recheck against a CDN/WAF-fronted target can false-negative a genuine finding just as easily as it filters a real fluke, so unreproduced critical/high matches are kept in their own `*_unverified.jsonl` file and still surfaced (clearly labeled) in `09_PRIORITY_REVIEW.txt` for manual confirmation.
 - **Checkpoint & Resume Support:** Tracks completed stages per target and configuration fingerprint so interrupted runs can be resumed cleanly with `-r`.
 - **Consolidated Triage Output:** Aggregates high-signal leads across all stages into `09_PRIORITY_REVIEW.txt` alongside `FINAL_SUMMARY.txt`.
 
@@ -45,7 +45,7 @@ Automated reconnaissance, attack-surface mapping, and vulnerability triage pipel
 
 - `bash` (4.0+), `curl`, `jq`
 - [subfinder](https://github.com/projectdiscovery/subfinder)
-- [naabu](https://github.com/projectdiscovery/naabu) *(or*[*RustScan*](https://github.com/bee-san/RustScan)*when using `-Rs`)*
+- [naabu](https://github.com/projectdiscovery/naabu) *(or [RustScan](https://github.com/bee-san/RustScan) when using `-Rs`)*
 - [httpx](https://github.com/projectdiscovery/httpx) *(invoked as `httpx-toolkit`)*
 - [katana](https://github.com/projectdiscovery/katana)
 - [arjun](https://github.com/s0md3v/Arjun)
@@ -133,7 +133,7 @@ Ensure `$HOME/go/bin` and `/usr/local/bin` are in your `PATH`, and add `output/`
 
 Results are saved under `output/<target>_<MODE>-<POWER>-<DEPTH>/`:
 
-- `09_PRIORITY_REVIEW.txt` — Consolidated starting point ranking verified secrets, access-control anomalies, critical/high findings, confirmed XSS, GraphQL introspection, and high-interest endpoints.
+- `09_PRIORITY_REVIEW.txt` — Consolidated starting point ranking verified secrets, access-control anomalies, critical/high findings, confirmed XSS, GraphQL introspection, and high-interest endpoints. Also includes a dedicated section for critical/high nuclei matches that did **not** reproduce on the automated re-check (single-shot verification against CDN/WAF-fronted hosts can false-negative real findings) — these are flagged for manual re-testing rather than silently dropped.
 - `FINAL_SUMMARY.txt` — High-level run metrics, runtime, and verified medium+ findings.
 - `01_subfinder_subdomains.txt` — DNS-validated, non-wildcard subdomains.
 - `02_port_scan_results.txt` & `02_5_nmap_service_versions.txt` — Open ports and non-web service fingerprints.
@@ -144,4 +144,5 @@ Results are saved under `output/<target>_<MODE>-<POWER>-<DEPTH>/`:
 - `04_7_access_control_diff.txt` — Multi-identity access control anomalies.
 - `05_trufflehog_verified_secrets.txt` — Live-verified secrets mapped to their source JS/sourcemap URLs.
 - `06_*_verified.jsonl` & `07_*_verified.jsonl` — Two-pass verified Nuclei findings with full request/response pairs.
+- `06_*_unverified.jsonl` & `07_*_unverified.jsonl` — Raw Nuclei matches that did **not** reproduce on the independent second pass. Not proof of a false positive — treat critical/high entries here as "needs manual confirmation," not "safe to ignore" (see `09_PRIORITY_REVIEW.txt`).
 - `run.log` — Detailed execution log and error diagnostics.
